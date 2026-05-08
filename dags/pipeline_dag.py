@@ -1,0 +1,209 @@
+"""
+pipeline_dag.py
+---------------
+Airflow DAG — ينظم كل خطوات الـ Pipeline
+يشتغل كل يوم الساعة 2 صباحاً تلقائياً
+"""
+
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from airflow.operators.bash import BashOperator
+from airflow.operators.empty import EmptyOperator
+from airflow.models import Variable
+import subprocess
+import sys
+import os
+
+# ─── Default Arguments ──────────────────────────
+default_args = {
+    "owner":             "data-team",
+    "depends_on_past":   False,
+    "retries":           2,
+    "retry_delay":       timedelta(minutes=5),
+    "execution_timeout": timedelta(hours=2),
+    "email_on_failure":  False,  # غيّرها True وضيف email لو عايز
+}
+
+# ─── DAG Definition ─────────────────────────────
+with DAG(
+    dag_id="ecommerce_sales_pipeline",
+    description="E-Commerce Sales Pipeline: Ingest → HDFS → Spark → PostgreSQL",
+    default_args=default_args,
+    schedule_interval="0 2 * * *",   # كل يوم الساعة 2 صباحاً
+    start_date=datetime(2024, 1, 1),
+    catchup=False,
+    tags=["pipeline", "sales", "spark", "hdfs"],
+) as dag:
+
+    # ─── Task 1: Start ──────────────────────────
+    start = EmptyOperator(task_id="pipeline_start")
+
+    # ─── Task 2: Generate Sample Data ───────────
+    def generate_data_task(**context):
+        """يولّد بيانات المبيعات"""
+        print("⚙️  Generating sales data...")
+        import pandas as pd
+        import numpy as np
+        import random
+        from datetime import datetime, timedelta
+
+        sys.path.insert(0, "/opt/airflow/scripts")
+        from generate_data import generate_sales, generate_customers
+
+        sales_df     = generate_sales(days=30, records_per_day=200)
+        customers_df = generate_customers(n=500)
+
+        os.makedirs("/opt/airflow/data/raw", exist_ok=True)
+        sales_df.to_csv("/opt/airflow/data/raw/sales_data.csv", index=False)
+        customers_df.to_csv("/opt/airflow/data/raw/customers.csv", index=False)
+
+        print(f"✅ Generated {len(sales_df):,} sales records")
+        return len(sales_df)
+
+    generate_data = PythonOperator(
+        task_id="generate_sample_data",
+        python_callable=generate_data_task,
+    )
+
+    # ─── Task 3: Fetch Weather API ──────────────
+    def fetch_weather_task(**context):
+        """يجيب بيانات الطقس من API"""
+        sys.path.insert(0, "/opt/airflow/scripts")
+        from fetch_weather import fetch_weather
+        import os
+
+        weather_df = fetch_weather(days_back=30)
+        weather_df.to_csv("/opt/airflow/data/raw/weather.csv", index=False)
+        print(f"✅ Fetched {len(weather_df)} days of weather data")
+        return len(weather_df)
+
+    fetch_weather = PythonOperator(
+        task_id="fetch_weather_api",
+        python_callable=fetch_weather_task,
+    )
+
+    # ─── Task 4: Upload to HDFS ─────────────────
+    def upload_hdfs_task(**context):
+        """يرفع البيانات لـ HDFS"""
+        from datetime import datetime
+        today = datetime.now().strftime("%Y/%m/%d")
+        hdfs_path = f"/pipeline/raw/{today}"
+
+        # إنشاء مجلدات HDFS
+        cmds = [
+            f"hdfs dfs -mkdir -p {hdfs_path}",
+            f"hdfs dfs -mkdir -p /pipeline/processed",
+            f"hdfs dfs -rm -f {hdfs_path}/sales_data.csv",
+            f"hdfs dfs -rm -f {hdfs_path}/weather.csv",
+            f"hdfs dfs -put /opt/airflow/data/raw/sales_data.csv {hdfs_path}/",
+            f"hdfs dfs -put /opt/airflow/data/raw/weather.csv {hdfs_path}/",
+        ]
+
+        for cmd in cmds:
+            print(f"  $ {cmd}")
+            result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+            if result.returncode != 0 and "-rm" not in cmd:
+                raise Exception(f"HDFS command failed: {result.stderr}")
+
+        print(f"✅ Data uploaded to HDFS: {hdfs_path}")
+
+    upload_to_hdfs = PythonOperator(
+        task_id="upload_to_hdfs",
+        python_callable=upload_hdfs_task,
+    )
+
+    # ─── Task 5: Run Spark Job ──────────────────
+    spark_processing = BashOperator(
+        task_id="spark_processing",
+        bash_command="""
+            spark-submit \
+              --master spark://spark-master:7077 \
+              --conf spark.sql.shuffle.partitions=4 \
+              --packages org.postgresql:postgresql:42.7.1 \
+              /opt/airflow/jobs/spark_transform.py
+        """,
+        env={
+            "HDFS_NAMENODE": "namenode:9000",
+            "SPARK_MASTER_URL": "spark://spark-master:7077",
+        }
+    )
+
+    # ─── Task 6: Validate Results ───────────────
+    def validate_results_task(**context):
+        """يتحقق إن البيانات اتحفظت صح"""
+        import psycopg2
+
+        conn = psycopg2.connect(
+            host="postgres", dbname="pipeline_db",
+            user="pipeline", password="pipeline"
+        )
+        cur = conn.cursor()
+
+        tables = ["daily_sales_summary", "top_products", "weather_sales_correlation"]
+        for table in tables:
+            cur.execute(f"SELECT COUNT(*) FROM {table}")
+            count = cur.fetchone()[0]
+            print(f"  📊 {table}: {count:,} rows")
+            if count == 0:
+                raise Exception(f"❌ Table {table} is empty!")
+
+        conn.close()
+        print("✅ Validation passed - all tables have data")
+
+    validate = PythonOperator(
+        task_id="validate_results",
+        python_callable=validate_results_task,
+    )
+
+    # ─── Task 7: Log Run ────────────────────────
+    def log_run_task(**context):
+        """يسجل نتيجة الـ pipeline run"""
+        import psycopg2
+        from datetime import datetime
+
+        ti = context["task_instance"]
+        generate_result = ti.xcom_pull(task_ids="generate_sample_data")
+
+        conn = psycopg2.connect(
+            host="postgres", dbname="pipeline_db",
+            user="pipeline", password="pipeline"
+        )
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO pipeline_runs (run_date, dag_id, status, records_processed)
+            VALUES (%s, %s, %s, %s)
+        """, (datetime.now().date(), "ecommerce_sales_pipeline", "SUCCESS", generate_result))
+        conn.commit()
+        conn.close()
+        print("✅ Run logged successfully")
+
+    log_run = PythonOperator(
+        task_id="log_pipeline_run",
+        python_callable=log_run_task,
+    )
+
+    # ─── End ────────────────────────────────────
+    end = EmptyOperator(task_id="pipeline_end")
+
+    # ═══════════════════════════════════════════════
+    #  ترتيب الخطوات (DAG Flow)
+    # ═══════════════════════════════════════════════
+    #
+    #  start
+    #    ├── generate_data ──┐
+    #    └── fetch_weather ──┤
+    #                        ▼
+    #                   upload_to_hdfs
+    #                        ▼
+    #                   spark_processing
+    #                        ▼
+    #                      validate
+    #                        ▼
+    #                      log_run
+    #                        ▼
+    #                       end
+    #
+
+    start >> [generate_data, fetch_weather] >> upload_to_hdfs
+    upload_to_hdfs >> spark_processing >> validate >> log_run >> end
