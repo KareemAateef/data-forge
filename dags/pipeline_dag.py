@@ -85,28 +85,45 @@ with DAG(
 
     # ─── Task 4: Upload to HDFS ─────────────────
     def upload_hdfs_task(**context):
-        """يرفع البيانات لـ HDFS"""
+        """يرفع البيانات لـ HDFS باستخدام WebHDFS"""
         from datetime import datetime
+        import requests
+        import os
+
         today = datetime.now().strftime("%Y/%m/%d")
-        hdfs_path = f"/pipeline/raw/{today}"
-
-        # إنشاء مجلدات HDFS
-        cmds = [
-            f"hdfs dfs -mkdir -p {hdfs_path}",
-            f"hdfs dfs -mkdir -p /pipeline/processed",
-            f"hdfs dfs -rm -f {hdfs_path}/sales_data.csv",
-            f"hdfs dfs -rm -f {hdfs_path}/weather.csv",
-            f"hdfs dfs -put /opt/airflow/data/raw/sales_data.csv {hdfs_path}/",
-            f"hdfs dfs -put /opt/airflow/data/raw/weather.csv {hdfs_path}/",
-        ]
-
-        for cmd in cmds:
-            print(f"  $ {cmd}")
-            result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-            if result.returncode != 0 and "-rm" not in cmd:
-                raise Exception(f"HDFS command failed: {result.stderr}")
-
-        print(f"✅ Data uploaded to HDFS: {hdfs_path}")
+        
+        # 1. Create directories
+        requests.put("http://namenode:9870/webhdfs/v1/pipeline/processed?op=MKDIRS")
+        requests.put("http://namenode:9870/webhdfs/v1/pipeline/output?op=MKDIRS")
+        
+        # 2. Upload files to HDFS
+        files_to_upload = {
+            "/opt/airflow/data/raw/sales_data.csv": f"/pipeline/raw/{today}/sales_data.csv",
+            "/opt/airflow/data/raw/weather.csv": f"/pipeline/raw/{today}/weather.csv",
+        }
+        
+        for local, hdfs in files_to_upload.items():
+            if not os.path.exists(local):
+                raise Exception(f"Local file not found: {local}")
+                
+            # Create HDFS directories for this day
+            requests.put(f"http://namenode:9870/webhdfs/v1{os.path.dirname(hdfs)}?op=MKDIRS")
+            
+            # Initiate upload
+            url = f"http://namenode:9870/webhdfs/v1{hdfs}?op=CREATE&overwrite=true"
+            r = requests.put(url, allow_redirects=False)
+            if r.status_code == 307:
+                redirect_url = r.headers['Location']
+                # Inside Docker Compose, "datanode" is resolvable, but sometimes it redirects with container ID.
+                # Python requests handles it perfectly in standard networks.
+                with open(local, 'rb') as f:
+                    res = requests.put(redirect_url, data=f)
+                    if res.status_code != 201:
+                        raise Exception(f"Failed to upload {hdfs} via WebHDFS: {res.text}")
+            else:
+                raise Exception(f"WebHDFS initiation failed for {hdfs}: {r.text}")
+                
+        print(f"✅ Data uploaded successfully to HDFS via WebHDFS!")
 
     upload_to_hdfs = PythonOperator(
         task_id="upload_to_hdfs",
@@ -117,7 +134,7 @@ with DAG(
     spark_processing = BashOperator(
         task_id="spark_processing",
         bash_command="""
-            spark-submit \
+            /home/airflow/.local/bin/spark-submit \
               --master spark://spark-master:7077 \
               --conf spark.sql.shuffle.partitions=4 \
               --packages org.postgresql:postgresql:42.7.1 \

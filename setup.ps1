@@ -1,47 +1,52 @@
-# ═══════════════════════════════════════════════
-#  setup.ps1 — Windows PowerShell Setup Script
-#  شغّل الملف ده مرة واحدة بس عشان تجهّز المشروع
-# ═══════════════════════════════════════════════
+# ===============================================
+#  setup.ps1 - Windows PowerShell Setup Script
+#  Run this once to initialize the project
+# ===============================================
 
 Write-Host ""
-Write-Host "═══════════════════════════════════════" -ForegroundColor Cyan
-Write-Host "  🚀 Data Pipeline Setup" -ForegroundColor Cyan
-Write-Host "═══════════════════════════════════════" -ForegroundColor Cyan
+Write-Host "===============================================" -ForegroundColor Cyan
+Write-Host "  Data Pipeline Setup" -ForegroundColor Cyan
+Write-Host "===============================================" -ForegroundColor Cyan
 Write-Host ""
 
-# ─── تأكد إن Docker شغال ────────────────────────
-Write-Host "🐳 Checking Docker..." -ForegroundColor Yellow
+# --- Check Docker is running ---
+Write-Host "[1/5] Checking Docker..." -ForegroundColor Yellow
 try {
     docker info | Out-Null
-    Write-Host "  ✅ Docker is running" -ForegroundColor Green
+    Write-Host "  OK - Docker is running" -ForegroundColor Green
 } catch {
-    Write-Host "  ❌ Docker is not running! Please start Docker Desktop first." -ForegroundColor Red
+    Write-Host "  ERROR - Docker is not running! Please start Docker Desktop first." -ForegroundColor Red
     exit 1
 }
 
-# ─── إنشاء المجلدات المطلوبة ─────────────────────
+# --- Create required directories ---
 Write-Host ""
-Write-Host "📁 Creating directories..." -ForegroundColor Yellow
+Write-Host "[2/5] Creating directories..." -ForegroundColor Yellow
 $dirs = @("data/raw", "data/processed", "logs", "dags", "jobs", "scripts", "config", "sql")
 foreach ($dir in $dirs) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 }
-Write-Host "  ✅ Directories created" -ForegroundColor Green
+Write-Host "  OK - Directories created" -ForegroundColor Green
 
-# ─── تشغيل Docker Compose ────────────────────────
+# --- Start Docker Compose ---
 Write-Host ""
-Write-Host "🐳 Starting all services (HDFS + Spark + Airflow + PostgreSQL)..." -ForegroundColor Yellow
-Write-Host "  This might take 3-5 minutes on first run..." -ForegroundColor Gray
+Write-Host "[3/5] Starting all services (HDFS + Spark + Airflow + PostgreSQL)..." -ForegroundColor Yellow
+Write-Host "  This might take 3-5 minutes on first run (downloading images)..." -ForegroundColor Gray
 
 docker-compose up -d
 
-Write-Host ""
-Write-Host "⏳ Waiting for services to be ready (60 seconds)..." -ForegroundColor Yellow
-Start-Sleep -Seconds 60
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  ERROR - docker-compose failed. Check the error above." -ForegroundColor Red
+    exit 1
+}
 
-# ─── تحقق من الـ Services ─────────────────────────
 Write-Host ""
-Write-Host "🔍 Checking services..." -ForegroundColor Yellow
+Write-Host "[4/5] Waiting 90 seconds for services to be ready..." -ForegroundColor Yellow
+Start-Sleep -Seconds 90
+
+# --- Check services ---
+Write-Host ""
+Write-Host "[5/5] Checking services..." -ForegroundColor Yellow
 
 $services = @(
     @{Name="HDFS NameNode";    Url="http://localhost:9870"},
@@ -52,41 +57,45 @@ $services = @(
 
 foreach ($svc in $services) {
     try {
-        $response = Invoke-WebRequest -Uri $svc.Url -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
-        Write-Host "  ✅ $($svc.Name) — $($svc.Url)" -ForegroundColor Green
+        Invoke-WebRequest -Uri $svc.Url -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop | Out-Null
+        Write-Host "  OK - $($svc.Name) is up at $($svc.Url)" -ForegroundColor Green
     } catch {
-        Write-Host "  ⚠️  $($svc.Name) — Not ready yet (try again in a moment)" -ForegroundColor Yellow
+        Write-Host "  WAIT - $($svc.Name) not ready yet (still starting up)" -ForegroundColor Yellow
     }
 }
 
-# ─── إنشاء مجلدات HDFS ───────────────────────────
+# --- Create HDFS directories ---
 Write-Host ""
-Write-Host "📂 Creating HDFS directories..." -ForegroundColor Yellow
-docker exec namenode hdfs dfs -mkdir -p /pipeline/raw
-docker exec namenode hdfs dfs -mkdir -p /pipeline/processed
-docker exec namenode hdfs dfs -mkdir -p /pipeline/output
-Write-Host "  ✅ HDFS directories created" -ForegroundColor Green
+Write-Host "Creating HDFS directories..." -ForegroundColor Yellow
+docker exec namenode hdfs dfs -mkdir -p /pipeline/raw    2>$null
+docker exec namenode hdfs dfs -mkdir -p /pipeline/processed 2>$null
+docker exec namenode hdfs dfs -mkdir -p /pipeline/output 2>$null
 
-# ─── Done ────────────────────────────────────────
+if ($LASTEXITCODE -eq 0) {
+    Write-Host "  OK - HDFS directories created" -ForegroundColor Green
+} else {
+    Write-Host "  WARN - HDFS not ready yet, directories will be created by the pipeline" -ForegroundColor Yellow
+}
+
+# --- Done ---
 Write-Host ""
-Write-Host "═══════════════════════════════════════" -ForegroundColor Green
-Write-Host "  ✅ Setup Complete!" -ForegroundColor Green
-Write-Host "═══════════════════════════════════════" -ForegroundColor Green
+Write-Host "===============================================" -ForegroundColor Green
+Write-Host "  Setup Complete!" -ForegroundColor Green
+Write-Host "===============================================" -ForegroundColor Green
 Write-Host ""
-Write-Host "  🌐 Open these URLs in your browser:" -ForegroundColor Cyan
-Write-Host "  ┌─────────────────────────────────────────────────────┐"
-Write-Host "  │  Airflow UI    → http://localhost:8090              │"
-Write-Host "  │  (user: admin / pass: admin)                        │"
-Write-Host "  │                                                     │"
-Write-Host "  │  HDFS UI       → http://localhost:9870              │"
-Write-Host "  │  YARN UI       → http://localhost:8088              │"
-Write-Host "  │  Spark UI      → http://localhost:8080              │"
-Write-Host "  └─────────────────────────────────────────────────────┘"
+Write-Host "  Open these URLs in your browser:" -ForegroundColor Cyan
+Write-Host "  +------------------------------------------------------+"
+Write-Host "  |  Airflow UI   ->  http://localhost:8090              |"
+Write-Host "  |  (user: admin / pass: admin)                         |"
+Write-Host "  |                                                      |"
+Write-Host "  |  HDFS UI      ->  http://localhost:9870              |"
+Write-Host "  |  YARN UI      ->  http://localhost:8088              |"
+Write-Host "  |  Spark UI     ->  http://localhost:8080              |"
+Write-Host "  +------------------------------------------------------+"
 Write-Host ""
-Write-Host "  ▶️  To run the pipeline manually:" -ForegroundColor Cyan
-Write-Host "     python scripts/generate_data.py" -ForegroundColor White
-Write-Host "     python scripts/fetch_weather.py" -ForegroundColor White
+Write-Host "  To run the pipeline manually, open Airflow UI" -ForegroundColor Cyan
+Write-Host "  and trigger DAG: ecommerce_sales_pipeline" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "  🛑 To stop everything:" -ForegroundColor Cyan
+Write-Host "  To stop everything:" -ForegroundColor Cyan
 Write-Host "     docker-compose down" -ForegroundColor White
 Write-Host ""
